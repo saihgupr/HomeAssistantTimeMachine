@@ -1612,6 +1612,67 @@ function normalizeAutomationData(data) {
   return [];
 }
 
+function isSafeLovelaceFileName(fileName) {
+  if (typeof fileName !== 'string' || !fileName.trim()) return false;
+  if (fileName !== path.basename(fileName)) return false;
+  if (fileName === '.' || fileName === '..') return false;
+  return fileName.startsWith('lovelace');
+}
+
+function mergeLovelaceView(liveJson, { viewData, viewPath, viewTitle, viewIndex }) {
+  if (!liveJson || typeof liveJson !== 'object' || !liveJson.data || !liveJson.data.config || !Array.isArray(liveJson.data.config.views)) {
+    throw new Error('Live dashboard does not contain a valid data.config.views array');
+  }
+  if (!viewData || typeof viewData !== 'object') {
+    throw new Error('viewData must be a valid object');
+  }
+
+  const views = liveJson.data.config.views;
+  const targetPath = typeof viewPath === 'string' && viewPath.trim() !== '' ? viewPath.trim() : null;
+  const targetTitle = typeof viewTitle === 'string' && viewTitle.trim() !== '' ? viewTitle.trim() : null;
+  let matchIdx = -1;
+
+  if (targetPath) {
+    matchIdx = views.findIndex(v => v && typeof v === 'object' && typeof v.path === 'string' && v.path.trim() === targetPath);
+  }
+
+  if (matchIdx === -1 && targetTitle) {
+    matchIdx = views.findIndex(v => {
+      if (!v || typeof v !== 'object' || typeof v.title !== 'string') return false;
+      if (v.title.trim() !== targetTitle) return false;
+      const livePath = typeof v.path === 'string' && v.path.trim() !== '' ? v.path.trim() : null;
+      if (targetPath && livePath && livePath !== targetPath) return false;
+      return true;
+    });
+  }
+
+  if (matchIdx === -1 && !targetPath && !targetTitle && Number.isInteger(viewIndex) && viewIndex >= 0 && viewIndex < views.length) {
+    const candidate = views[viewIndex];
+    const candidatePath = candidate && typeof candidate.path === 'string' && candidate.path.trim() !== '';
+    const candidateTitle = candidate && typeof candidate.title === 'string' && candidate.title.trim() !== '';
+    if (!candidatePath && !candidateTitle) {
+      matchIdx = viewIndex;
+    }
+  }
+
+  let action;
+  let resultIndex;
+  if (matchIdx !== -1) {
+    views[matchIdx] = viewData;
+    action = 'replaced';
+    resultIndex = matchIdx;
+  } else {
+    const insertIdx = Number.isInteger(viewIndex)
+      ? Math.min(Math.max(0, viewIndex), views.length)
+      : views.length;
+    views.splice(insertIdx, 0, viewData);
+    action = 'inserted';
+    resultIndex = insertIdx;
+  }
+
+  return { updatedJson: liveJson, action, viewIndex: resultIndex };
+}
+
 async function checkAutomationsChanges(backupPath, configPath) {
   try {
     // Get all automation file paths from configuration.yaml
@@ -3704,6 +3765,77 @@ app.post('/api/restore-lovelace-file', async (req, res) => {
     res.json({ success: true, message: 'Lovelace file restored successfully', needsRestart });
   } catch (error) {
     console.error('[restore-lovelace-file] Error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/restore-lovelace-view', async (req, res) => {
+  try {
+    const {
+      fileName,
+      viewData,
+      viewPath,
+      viewTitle,
+      viewIndex,
+      timezone,
+      liveConfigPath,
+      smartBackupEnabled
+    } = req.body;
+
+    if (!isSafeLovelaceFileName(fileName)) {
+      return res.status(400).json({ error: 'Invalid Lovelace fileName' });
+    }
+    if (!viewData || typeof viewData !== 'object' || Array.isArray(viewData)) {
+      return res.status(400).json({ error: 'viewData object is required' });
+    }
+
+    const configPath = liveConfigPath || '/config';
+    const targetFilePath = path.join(configPath, '.storage', fileName);
+
+    let liveRaw;
+    try {
+      liveRaw = await fs.readFile(targetFilePath, 'utf-8');
+    } catch (err) {
+      return res.status(404).json({ error: 'Live dashboard file not found. Restore the entire dashboard instead.' });
+    }
+
+    let liveJson;
+    try {
+      liveJson = JSON.parse(liveRaw);
+    } catch (err) {
+      return res.status(400).json({ error: 'Live dashboard file is not valid JSON' });
+    }
+
+    let mergeResult;
+    try {
+      mergeResult = mergeLovelaceView(liveJson, { viewData, viewPath, viewTitle, viewIndex });
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+
+    // Perform a pre-restore backup before modifying the live dashboard
+    let effectiveSmartBackup = smartBackupEnabled;
+    if (typeof smartBackupEnabled === 'undefined') {
+      const scheduledJobsData = await loadScheduledJobs();
+      const defaultJob = scheduledJobsData.jobs?.['default-backup-job'] || {};
+      effectiveSmartBackup = defaultJob.smartBackupEnabled ?? false;
+    }
+    await performBackup(liveConfigPath || null, null, 'pre-restore', false, 100, timezone, effectiveSmartBackup);
+
+    await fs.writeFile(targetFilePath, JSON.stringify(mergeResult.updatedJson, null, 2), 'utf-8');
+
+    const auth = await getHomeAssistantAuth();
+    const needsRestart = !!(auth.baseUrl && auth.token);
+
+    res.json({
+      success: true,
+      action: mergeResult.action,
+      viewIndex: mergeResult.viewIndex,
+      message: `Lovelace view ${mergeResult.action} successfully`,
+      needsRestart
+    });
+  } catch (error) {
+    console.error('[restore-lovelace-view] Error:', error);
     res.status(500).json({ error: error.message });
   }
 });

@@ -57,6 +57,20 @@
           <p id="diffSubtitle" style="font-size: 14px; color: #9ca3af;"></p>
         </div>
       </div>
+      <div id="lovelaceToolbar" class="lovelace-toolbar" style="display: none;">
+        <div class="lovelace-toolbar-group">
+          <label class="lovelace-toolbar-label" for="lovelaceViewSelect">Scope</label>
+          <select id="lovelaceViewSelect" class="lovelace-view-select" aria-label="Select dashboard or view"></select>
+        </div>
+        <div class="lovelace-toolbar-group lovelace-toolbar-actions">
+          <div class="lovelace-format-toggle" role="group" aria-label="Display format">
+            <button type="button" class="lovelace-format-btn active" data-format="json">JSON</button>
+            <button type="button" class="lovelace-format-btn" data-format="yaml">YAML</button>
+          </div>
+          <button type="button" id="copyLovelaceYamlBtn" class="lovelace-action-btn" title="Copy YAML for Home Assistant raw editor">Copy YAML</button>
+          <button type="button" id="downloadLovelaceYamlBtn" class="lovelace-action-btn" title="Download YAML file">Export YAML</button>
+        </div>
+      </div>
       <div class="modal-body modal-body--diff" id="diffModalBody">
         <!-- Content will be dynamically inserted based on status -->
       </div>
@@ -1796,6 +1810,7 @@
 
     // Show diff viewer
     async function showDiffViewer(item) {
+      hideLovelaceToolbar();
       selectedItem = item;
       const key = item._uid || item.id || item.alias || '';
       const liveItem = liveItemsMap[key];
@@ -2161,57 +2176,430 @@
       });
     }
 
-    // Show Lovelace diff modal
-    function showLovelaceDiffModal() {
-      const modal = document.getElementById('diffModal');
-      const status = lovelaceFileStatuses[selectedLovelaceFile.name];
-      const noChanges = lovelaceBackupContent === lovelaceLiveContent;
+    let lovelaceViewFormat = 'json';
+    let lovelaceSelectedViewKey = '__all__';
+    let lovelaceViewEntries = [];
+    let lovelaceParsedBackup = null;
+    let lovelaceParsedLive = null;
 
-      document.getElementById('diffTitle').textContent = selectedLovelaceFile.name;
+    function hideLovelaceToolbar() {
+      const toolbar = document.getElementById('lovelaceToolbar');
+      if (toolbar) toolbar.style.display = 'none';
+      const restoreBtn = document.getElementById('restoreBtn');
+      if (restoreBtn) {
+        restoreBtn.disabled = false;
+        const fullRestoreText = getStyledText('ui.buttons.restoreThisVersion') || 'Restore This Version';
+        const shortRestoreText = getStyledText('ui.buttons.restore') || 'Restore';
+        restoreBtn.innerHTML = `<span class="restore-text-full">${fullRestoreText}</span><span class="restore-text-short">${shortRestoreText}</span>`;
+      }
+    }
 
+    function safeParseJson(raw) {
+      if (typeof raw !== 'string' || !raw.trim()) return null;
+      try {
+        return JSON.parse(raw);
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function extractLovelaceConfig(parsed) {
+      if (parsed && typeof parsed === 'object' && parsed.data && parsed.data.config && typeof parsed.data.config === 'object') {
+        return parsed.data.config;
+      }
+      return parsed;
+    }
+
+    function formatLovelaceValue(value, format, rawFallback = null) {
+      if (value === null || typeof value === 'undefined') return null;
+      if (format === 'yaml') {
+        if (window.jsyaml && typeof window.jsyaml.dump === 'function') {
+          return window.jsyaml.dump(value, { lineWidth: -1, noRefs: true });
+        }
+        throw new Error('YAML formatter is still loading. Please try again in a moment.');
+      }
+      if (typeof rawFallback === 'string') return rawFallback;
+      return JSON.stringify(value, null, 2);
+    }
+
+    function getLovelaceViewLabel(view, index) {
+      const title = view && typeof view.title === 'string' && view.title.trim() ? view.title.trim() : '';
+      const pathStr = view && typeof view.path === 'string' && view.path.trim() ? view.path.trim() : '';
+      const subviewTag = view && view.subview ? ' (subview)' : '';
+      if (title && pathStr) return `${title} (/${pathStr})${subviewTag}`;
+      if (title) return `${title}${subviewTag}`;
+      if (pathStr) return `/${pathStr}${subviewTag}`;
+      return `View ${index + 1}${subviewTag}`;
+    }
+
+    function buildLovelaceViewEntries(backupParsed, liveParsed) {
+      const backupViews = Array.isArray(backupParsed?.data?.config?.views) ? backupParsed.data.config.views : [];
+      const liveViews = Array.isArray(liveParsed?.data?.config?.views) ? liveParsed.data.config.views : [];
+      const entries = [];
+      const usedLiveIndices = new Set();
+
+      const findLiveMatch = (bView, bIdx) => {
+        const bPath = bView && typeof bView.path === 'string' && bView.path.trim() !== '' ? bView.path.trim() : null;
+        const bTitle = bView && typeof bView.title === 'string' && bView.title.trim() !== '' ? bView.title.trim() : null;
+
+        if (bPath) {
+          const idx = liveViews.findIndex((lv, i) => !usedLiveIndices.has(i) && lv && typeof lv.path === 'string' && lv.path.trim() === bPath);
+          if (idx !== -1) return idx;
+        }
+        if (bTitle) {
+          const idx = liveViews.findIndex((lv, i) => {
+            if (usedLiveIndices.has(i) || !lv || typeof lv.title !== 'string') return false;
+            if (lv.title.trim() !== bTitle) return false;
+            const lPath = typeof lv.path === 'string' && lv.path.trim() !== '' ? lv.path.trim() : null;
+            if (bPath && lPath && lPath !== bPath) return false;
+            return true;
+          });
+          if (idx !== -1) return idx;
+        }
+        if (!bPath && !bTitle && bIdx < liveViews.length && !usedLiveIndices.has(bIdx)) {
+          const lv = liveViews[bIdx];
+          const lPath = lv && typeof lv.path === 'string' && lv.path.trim() !== '';
+          const lTitle = lv && typeof lv.title === 'string' && lv.title.trim() !== '';
+          if (!lPath && !lTitle) return bIdx;
+        }
+        return -1;
+      };
+
+      backupViews.forEach((bView, bIdx) => {
+        const liveIdx = findLiveMatch(bView, bIdx);
+        let lView = null;
+        if (liveIdx !== -1) {
+          usedLiveIndices.add(liveIdx);
+          lView = liveViews[liveIdx];
+        }
+        let status = 'deleted';
+        if (lView) {
+          status = JSON.stringify(bView) === JSON.stringify(lView) ? 'unchanged' : 'changed';
+        }
+        entries.push({
+          key: `backup:${bIdx}`,
+          label: getLovelaceViewLabel(bView, bIdx),
+          backupView: bView,
+          liveView: lView,
+          backupIndex: bIdx,
+          viewPath: bView && typeof bView.path === 'string' ? bView.path.trim() : '',
+          viewTitle: bView && typeof bView.title === 'string' ? bView.title.trim() : '',
+          status
+        });
+      });
+
+      liveViews.forEach((lView, lIdx) => {
+        if (usedLiveIndices.has(lIdx)) return;
+        entries.push({
+          key: `live:${lIdx}`,
+          label: getLovelaceViewLabel(lView, lIdx),
+          backupView: null,
+          liveView: lView,
+          backupIndex: null,
+          viewPath: lView && typeof lView.path === 'string' ? lView.path.trim() : '',
+          viewTitle: lView && typeof lView.title === 'string' ? lView.title.trim() : '',
+          status: 'live-only'
+        });
+      });
+
+      return entries;
+    }
+
+    function getSelectedLovelaceYamlPayload() {
+      if (lovelaceSelectedViewKey !== '__all__') {
+        const entry = lovelaceViewEntries.find(e => e.key === lovelaceSelectedViewKey);
+        if (!entry) return null;
+        const target = entry.backupView || entry.liveView;
+        if (!target) return null;
+        const slugSource = entry.viewPath || entry.viewTitle || `view-${(entry.backupIndex ?? 0) + 1}`;
+        const slug = slugSource.toLowerCase().replace(/[^a-z0-9-_]+/g, '-').replace(/^-+|-+$/g, '') || 'view';
+        return {
+          yaml: formatLovelaceValue(target, 'yaml'),
+          filename: `${selectedLovelaceFile ? selectedLovelaceFile.name : 'lovelace'}-${slug}.yaml`,
+          label: entry.label
+        };
+      }
+      if (!lovelaceParsedBackup) return null;
+      const config = extractLovelaceConfig(lovelaceParsedBackup);
+      return {
+        yaml: formatLovelaceValue(config, 'yaml'),
+        filename: `${selectedLovelaceFile ? selectedLovelaceFile.name : 'lovelace'}.yaml`,
+        label: selectedLovelaceFile ? selectedLovelaceFile.name : 'dashboard'
+      };
+    }
+
+    function updateLovelaceRestoreButtonState(entry) {
+      const restoreBtn = document.getElementById('restoreBtn');
+      if (!restoreBtn) return;
+      if (!entry) {
+        restoreBtn.disabled = false;
+        const fullRestoreText = getStyledText('ui.buttons.restoreThisVersion') || 'Restore This Version';
+        const shortRestoreText = getStyledText('ui.buttons.restore') || 'Restore';
+        restoreBtn.innerHTML = `<span class="restore-text-full">${fullRestoreText}</span><span class="restore-text-short">${shortRestoreText}</span>`;
+      } else if (!entry.backupView) {
+        restoreBtn.disabled = true;
+        restoreBtn.innerHTML = `<span class="restore-text-full">Live Only (Not in Backup)</span><span class="restore-text-short">Live Only</span>`;
+      } else {
+        restoreBtn.disabled = false;
+        restoreBtn.innerHTML = `<span class="restore-text-full">Restore This View</span><span class="restore-text-short">Restore View</span>`;
+      }
+    }
+
+    function populateLovelaceToolbar() {
+      const toolbar = document.getElementById('lovelaceToolbar');
+      const select = document.getElementById('lovelaceViewSelect');
+      if (!toolbar || !select) return;
+
+      const options = [`<option value="__all__">Entire Dashboard</option>`];
+      lovelaceViewEntries.forEach(entry => {
+        const statusTag = entry.status === 'changed' ? ' • Changed'
+          : entry.status === 'deleted' ? ' • Deleted'
+          : entry.status === 'live-only' ? ' • Live only'
+          : '';
+        options.push(`<option value="${escapeHtml(entry.key)}">${escapeHtml(entry.label + statusTag)}</option>`);
+      });
+      select.innerHTML = options.join('');
+      select.value = lovelaceSelectedViewKey;
+      select.disabled = lovelaceViewEntries.length === 0;
+
+      toolbar.querySelectorAll('.lovelace-format-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.format === lovelaceViewFormat);
+        btn.disabled = btn.dataset.format === 'yaml' && !lovelaceParsedBackup;
+      });
+      const copyBtn = document.getElementById('copyLovelaceYamlBtn');
+      const dlBtn = document.getElementById('downloadLovelaceYamlBtn');
+      const canExportYaml = Boolean(lovelaceParsedBackup || (lovelaceSelectedViewKey !== '__all__' && lovelaceParsedLive));
+      if (copyBtn) copyBtn.disabled = !canExportYaml;
+      if (dlBtn) dlBtn.disabled = !canExportYaml;
+
+      toolbar.style.display = 'flex';
+    }
+
+    function renderLovelaceDiffContent() {
       const modalBody = document.getElementById('diffModalBody');
+      const backupTimestamp = currentBackupName ? formatFolderName(currentBackupName, currentBackupMtime) : '';
 
-      // Apply saved palette preference
+      let backupDisplay = null;
+      let liveDisplay = null;
+      let selectedEntry = null;
 
-      if (!lovelaceLiveContent) {
-        // Deleted state
-        document.getElementById('diffSubtitle').innerHTML = `<span>${formatFolderName(currentBackupName, currentBackupMtime)}</span>`; modalBody.innerHTML = `
+      if (lovelaceSelectedViewKey !== '__all__') {
+        selectedEntry = lovelaceViewEntries.find(e => e.key === lovelaceSelectedViewKey) || null;
+      }
+
+      try {
+        if (selectedEntry) {
+          document.getElementById('diffTitle').textContent = `${selectedLovelaceFile.name} — ${selectedEntry.label}`;
+          backupDisplay = selectedEntry.backupView ? formatLovelaceValue(selectedEntry.backupView, lovelaceViewFormat) : null;
+          liveDisplay = selectedEntry.liveView ? formatLovelaceValue(selectedEntry.liveView, lovelaceViewFormat) : null;
+        } else {
+          document.getElementById('diffTitle').textContent = selectedLovelaceFile.name;
+          if (lovelaceViewFormat === 'yaml' && lovelaceParsedBackup) {
+            backupDisplay = formatLovelaceValue(extractLovelaceConfig(lovelaceParsedBackup), 'yaml');
+            liveDisplay = lovelaceParsedLive ? formatLovelaceValue(extractLovelaceConfig(lovelaceParsedLive), 'yaml') : null;
+          } else {
+            backupDisplay = lovelaceBackupContent;
+            liveDisplay = lovelaceLiveContent;
+          }
+        }
+      } catch (err) {
+        showNotification(err.message, 'error');
+        lovelaceViewFormat = 'json';
+        populateLovelaceToolbar();
+        return renderLovelaceDiffContent();
+      }
+
+      updateLovelaceRestoreButtonState(selectedEntry);
+
+      if (selectedEntry && !selectedEntry.backupView && liveDisplay !== null) {
+        document.getElementById('diffSubtitle').textContent = 'View exists only in the live dashboard (added after this backup).';
+        modalBody.innerHTML = `
           <div class="diff-state-block">
-            <div class="diff-state-banner diff-state-banner-deleted">
-              <span class="diff-state-label">${getStyledText('ui.diffViewer.fileDeleted')}</span>
+            <div class="diff-state-banner diff-state-banner-unchanged">
+              <span class="diff-state-label">Live Only</span>
             </div>
-            <pre class="code-viewer"><code>${lovelaceBackupContent}</code></pre>
+            <pre class="code-viewer"><code>${escapeHtml(liveDisplay)}</code></pre>
           </div>
         `;
-      } else if (noChanges) {
-        // Unchanged state
+      } else if (!liveDisplay) {
+        document.getElementById('diffSubtitle').innerHTML = `<span>${escapeHtml(backupTimestamp)}</span>`;
+        modalBody.innerHTML = `
+          <div class="diff-state-block">
+            <div class="diff-state-banner diff-state-banner-deleted">
+              <span class="diff-state-label">${selectedEntry ? 'View Deleted from Live' : getStyledText('ui.diffViewer.fileDeleted')}</span>
+            </div>
+            <pre class="code-viewer"><code>${escapeHtml(backupDisplay || '')}</code></pre>
+          </div>
+        `;
+      } else if (backupDisplay === liveDisplay) {
         document.getElementById('diffSubtitle').textContent = getStyledText('ui.diffViewer.noChanges');
         modalBody.innerHTML = `
           <div class="diff-state-block">
             <div class="diff-state-banner diff-state-banner-unchanged">
               <span class="diff-state-label">${getStyledText('ui.diffViewer.currentVersion')}</span>
             </div>
-            <pre class="code-viewer"><code>${lovelaceBackupContent}</code></pre>
+            <pre class="code-viewer"><code>${escapeHtml(backupDisplay || '')}</code></pre>
           </div>
         `;
       } else {
-        // Changed state - side by side comparison with diff highlighting
         document.getElementById('diffSubtitle').textContent = getStyledText('ui.diffViewer.compareVersions');
-        const backupTimestamp = currentBackupName ? formatFolderName(currentBackupName, currentBackupMtime) : '';
-        const diffHtml = generateDiff(lovelaceLiveContent, lovelaceBackupContent, {
+        const diffHtml = generateDiff(liveDisplay, backupDisplay, {
           leftLabel: getStyledText('ui.diffViewer.liveVersion'),
           rightLabel: getStyledText('ui.diffViewer.backupVersion'),
           rightMeta: backupTimestamp,
-          bannerText: formatFolderName(currentBackupName, currentBackupMtime)
+          bannerText: backupTimestamp
         });
-        modalBody.innerHTML = `
-          ${diffHtml}
-        `;
+        modalBody.innerHTML = `${diffHtml}`;
       }
 
       setDiffPalette(currentPalette);
+    }
+
+    // Show Lovelace diff modal
+    function showLovelaceDiffModal() {
+      const modal = document.getElementById('diffModal');
+      lovelaceParsedBackup = safeParseJson(lovelaceBackupContent);
+      lovelaceParsedLive = safeParseJson(lovelaceLiveContent);
+      lovelaceViewEntries = buildLovelaceViewEntries(lovelaceParsedBackup, lovelaceParsedLive);
+      lovelaceSelectedViewKey = '__all__';
+      populateLovelaceToolbar();
+      renderLovelaceDiffContent();
       modal.style.display = 'flex';
     }
+
+    async function copyTextWithFallback(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return;
+        } catch (err) {
+          // Fall through to textarea copy for restricted webviews/iframes
+        }
+      }
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      try {
+        const ok = document.execCommand('copy');
+        if (!ok) throw new Error('Clipboard copy failed');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
+
+    async function restoreLovelaceView(entry) {
+      if (!selectedLovelaceFile || !entry || !entry.backupView) return;
+      if (!lovelaceParsedLive) {
+        showNotification('Live dashboard file is missing or invalid JSON. Restore the entire dashboard instead.', 'error');
+        return;
+      }
+
+      const backupTimestamp = currentBackupName ? formatFolderName(currentBackupName, currentBackupMtime) : 'selected backup';
+      const actionVerb = entry.liveView ? 'replace' : 're-insert';
+      const confirmed = await showConfirmDialog({
+        title: 'Restore Lovelace View?',
+        message: `This will ${actionVerb} "${entry.label}" in "${selectedLovelaceFile.name}" using the version from ${backupTimestamp}. All other views will be preserved, and a pre-restore backup will be created first.`,
+        confirmLabel: entry.liveView ? 'Replace View' : 'Restore View',
+        cancelLabel: 'Cancel'
+      });
+      if (!confirmed) return;
+
+      try {
+        const response = await fetch(url('/api/restore-lovelace-view'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: selectedLovelaceFile.name,
+            viewData: entry.backupView,
+            viewPath: entry.viewPath,
+            viewTitle: entry.viewTitle,
+            viewIndex: entry.backupIndex,
+            timezone: getTimezone(),
+            liveConfigPath: haConfig.liveConfigPath
+          })
+        });
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(data.error || 'View restore failed');
+        }
+
+        document.getElementById('diffModal').style.display = 'none';
+        hideLovelaceToolbar();
+
+        if (haConfig && haConfig.haAuthConfigured) {
+          try {
+            await fetch(url('/api/reload-home-assistant'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ service: 'lovelace.reload' })
+            });
+          } catch (reloadError) {
+            console.error('[restoreLovelaceView] Reload error:', reloadError);
+          }
+        }
+        showNotification(`View "${entry.label}" ${data.action === 'inserted' ? 'restored' : 'replaced'}!`, 'success');
+        await loadLovelaceFiles();
+      } catch (error) {
+        console.error('[restoreLovelaceView] Error:', error);
+        showNotification(getStyledText('notifications.errorGeneric', { error: error.message }) || ('Error restoring view: ' + error.message), 'error');
+      }
+    }
+
+    // Bind Lovelace toolbar controls once
+    document.getElementById('lovelaceViewSelect')?.addEventListener('change', (e) => {
+      lovelaceSelectedViewKey = e.target.value;
+      renderLovelaceDiffContent();
+    });
+
+    document.querySelectorAll('#lovelaceToolbar .lovelace-format-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        lovelaceViewFormat = btn.dataset.format;
+        populateLovelaceToolbar();
+        renderLovelaceDiffContent();
+      });
+    });
+
+    document.getElementById('copyLovelaceYamlBtn')?.addEventListener('click', async () => {
+      try {
+        const payload = getSelectedLovelaceYamlPayload();
+        if (!payload) {
+          showNotification('No valid Lovelace data available to export as YAML.', 'error');
+          return;
+        }
+        await copyTextWithFallback(payload.yaml);
+        showNotification(`Copied YAML for "${payload.label}"!`, 'success');
+      } catch (err) {
+        showNotification('Error copying YAML: ' + err.message, 'error');
+      }
+    });
+
+    document.getElementById('downloadLovelaceYamlBtn')?.addEventListener('click', () => {
+      try {
+        const payload = getSelectedLovelaceYamlPayload();
+        if (!payload) {
+          showNotification('No valid Lovelace data available to export as YAML.', 'error');
+          return;
+        }
+        const blob = new Blob([payload.yaml], { type: 'application/x-yaml;charset=utf-8' });
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = payload.filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        showNotification(`Downloaded ${payload.filename}`, 'success');
+      } catch (err) {
+        showNotification('Error exporting YAML: ' + err.message, 'error');
+      }
+    });
 
     // Restore Lovelace file
     async function restoreLovelaceFile() {
@@ -2391,6 +2779,7 @@
 
     // Show ESPHome diff modal
     function showEsphomeDiffModal() {
+      hideLovelaceToolbar();
       const modal = document.getElementById('diffModal');
       const status = esphomeFileStatuses[selectedEsphomeFile.name];
       const noChanges = esphomeBackupContent === esphomeLiveContent;
@@ -2591,6 +2980,7 @@
 
     // Show Packages diff modal
     function showPackagesDiffModal() {
+      hideLovelaceToolbar();
       const modal = document.getElementById('diffModal');
       const status = packagesFileStatuses[selectedPackagesFile.name];
       const noChanges = packagesBackupContent === packagesLiveContent;
@@ -2687,7 +3077,12 @@
     // Update restore button for Lovelace
     document.getElementById('restoreBtn').addEventListener('click', () => {
       if (currentMode === 'lovelace') {
-        restoreLovelaceFile();
+        if (lovelaceSelectedViewKey !== '__all__') {
+          const entry = lovelaceViewEntries.find(e => e.key === lovelaceSelectedViewKey);
+          restoreLovelaceView(entry);
+        } else {
+          restoreLovelaceFile();
+        }
       } else if (currentMode === 'esphome' && esphomeFeatureEnabled) {
         restoreEsphomeFile();
       } else if (currentMode === 'packages' && packagesFeatureEnabled) {
