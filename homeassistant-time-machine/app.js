@@ -3814,13 +3814,16 @@ app.post('/api/restore-lovelace-view', async (req, res) => {
     }
 
     // Perform a pre-restore backup before modifying the live dashboard
+    const options = await getAddonOptions();
+    const dockerSettings = await loadDockerSettings();
+    const scheduledJobsData = await loadScheduledJobs();
+    const defaultJob = scheduledJobsData.jobs?.['default-backup-job'] || {};
     let effectiveSmartBackup = smartBackupEnabled;
     if (typeof smartBackupEnabled === 'undefined') {
-      const scheduledJobsData = await loadScheduledJobs();
-      const defaultJob = scheduledJobsData.jobs?.['default-backup-job'] || {};
       effectiveSmartBackup = defaultJob.smartBackupEnabled ?? false;
     }
-    await performBackup(liveConfigPath || null, null, 'pre-restore', false, 100, timezone, effectiveSmartBackup);
+    const configuredBackupFolder = options.backupFolderPath || dockerSettings.backupFolderPath || defaultJob.backupFolderPath || null;
+    await performBackup(liveConfigPath || null, configuredBackupFolder, 'pre-restore', false, 100, timezone, effectiveSmartBackup);
 
     await fs.writeFile(targetFilePath, JSON.stringify(mergeResult.updatedJson, null, 2), 'utf-8');
 
