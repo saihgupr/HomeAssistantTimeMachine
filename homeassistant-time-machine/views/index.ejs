@@ -1551,10 +1551,21 @@
 
         const data = await response.json();
         const rawItems = data.automations || data.scripts || [];
-        allItems = rawItems.map((item, idx) => ({
-          ...item,
-          _uid: item.id ? item.id : (item.alias ? `${item.alias}__idx_${idx}` : `item__idx_${idx}`)
-        }));
+        const seenUids = new Set();
+        allItems = rawItems.map((item, idx) => {
+          const hasId = item.id !== undefined && item.id !== null && String(item.id).trim() !== '';
+          const baseUid = hasId
+            ? String(item.id).trim()
+            : (typeof item.alias === 'string' && item.alias.trim() !== ''
+                ? `${item.alias.trim()}__idx_${idx}`
+                : `item__idx_${idx}`);
+          const uid = seenUids.has(baseUid) ? `${baseUid}__idx_${idx}` : baseUid;
+          seenUids.add(uid);
+          return {
+            ...item,
+            _uid: uid
+          };
+        });
 
         if (allItems.length === 0) {
           document.getElementById('itemsList').innerHTML = `<p class="empty-state">${getStyledText('ui.itemsList.noItems', { mode: currentMode })}</p>`;

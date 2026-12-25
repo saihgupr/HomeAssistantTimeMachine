@@ -2046,6 +2046,86 @@ function normalizeAutomationData(data) {
   return [];
 }
 
+function normalizeItemId(value) {
+  if (value === undefined || value === null) return null;
+  const str = String(value).trim();
+  return str === '' ? null : str;
+}
+
+function normalizeItemAlias(value) {
+  if (typeof value !== 'string') return null;
+  const str = value.trim();
+  return str === '' ? null : str;
+}
+
+function matchLiveItems(itemIdentifiers, allItems) {
+  const descriptors = (itemIdentifiers || []).map((itemReq) =>
+    typeof itemReq === 'object' && itemReq !== null
+      ? itemReq
+      : { _uid: itemReq, id: itemReq, alias: itemReq }
+  );
+  const liveItems = {};
+  const matchedKeys = new Set();
+  const usedIndices = new Set();
+
+  // Pass 1: exact normalized ID match
+  descriptors.forEach((descriptor) => {
+    const key = descriptor._uid || descriptor.id || descriptor.alias;
+    if (!key || matchedKeys.has(key)) return;
+    const targetId = normalizeItemId(descriptor.id);
+    if (!targetId) return;
+
+    const matchIdx = allItems.findIndex(
+      (item, idx) => !usedIndices.has(idx) && normalizeItemId(item.id) === targetId
+    );
+    if (matchIdx !== -1) {
+      usedIndices.add(matchIdx);
+      matchedKeys.add(key);
+      liveItems[key] = allItems[matchIdx];
+    }
+  });
+
+  // Pass 2: exact alias match (do not pair two items with conflicting IDs)
+  descriptors.forEach((descriptor) => {
+    const key = descriptor._uid || descriptor.id || descriptor.alias;
+    if (!key || matchedKeys.has(key)) return;
+    const targetAlias = normalizeItemAlias(descriptor.alias);
+    if (!targetAlias) return;
+    const targetId = normalizeItemId(descriptor.id);
+
+    const matchIdx = allItems.findIndex((item, idx) => {
+      if (usedIndices.has(idx)) return false;
+      if (normalizeItemAlias(item.alias) !== targetAlias) return false;
+      const liveId = normalizeItemId(item.id);
+      if (targetId && liveId && liveId !== targetId) return false;
+      return true;
+    });
+    if (matchIdx !== -1) {
+      usedIndices.add(matchIdx);
+      matchedKeys.add(key);
+      liveItems[key] = allItems[matchIdx];
+    }
+  });
+
+  // Pass 3: index fallback only for anonymous items lacking both id and alias
+  descriptors.forEach((descriptor) => {
+    const key = descriptor._uid || descriptor.id || descriptor.alias;
+    if (!key || matchedKeys.has(key)) return;
+    if (normalizeItemId(descriptor.id) || normalizeItemAlias(descriptor.alias)) return;
+
+    if (typeof descriptor.index === 'number' && descriptor.index >= 0 && descriptor.index < allItems.length) {
+      const candidate = allItems[descriptor.index];
+      if (!usedIndices.has(descriptor.index) && !normalizeItemId(candidate.id) && !normalizeItemAlias(candidate.alias)) {
+        usedIndices.add(descriptor.index);
+        matchedKeys.add(key);
+        liveItems[key] = candidate;
+      }
+    }
+  });
+
+  return liveItems;
+}
+
 async function checkAutomationsChanges(backupPath, configPath) {
   try {
     // Get all automation file paths from configuration.yaml
@@ -2097,11 +2177,23 @@ async function checkAutomationsChanges(backupPath, configPath) {
     }
 
     // Only check for deleted or modified items (not new items, since UI only shows backup items)
-    for (const backupItem of backupArray) {
-      const key = backupItem.id || backupItem.alias;
-      if (!key) continue;
+    const descriptors = backupArray.map((item, idx) => {
+      const normId = normalizeItemId(item.id);
+      const normAlias = normalizeItemAlias(item.alias);
+      return {
+        _uid: `__chk_${idx}`,
+        id: normId,
+        alias: normAlias,
+        index: idx
+      };
+    });
+    const matchedLive = matchLiveItems(descriptors, liveArray);
 
-      const liveItem = liveArray.find(l => l.id === key || l.alias === key);
+    for (let idx = 0; idx < backupArray.length; idx++) {
+      const backupItem = backupArray[idx];
+      if (!normalizeItemId(backupItem.id) && !normalizeItemAlias(backupItem.alias)) continue;
+
+      const liveItem = matchedLive[`__chk_${idx}`];
       if (!liveItem) return true; // Deleted
 
       if (jsyaml.dump(backupItem) !== jsyaml.dump(liveItem)) return true; // Modified
@@ -2496,40 +2588,7 @@ app.post('/api/get-live-items', async (req, res) => {
     // Get all file paths from configuration.yaml
     const allItems = await loadLiveItemsForMode(mode, configPath);
 
-    const liveItems = {};
-    const usedIndices = new Set();
-
-    (itemIdentifiers || []).forEach(itemReq => {
-      let descriptor = typeof itemReq === 'object' && itemReq !== null
-        ? itemReq
-        : { _uid: itemReq, id: itemReq, alias: itemReq };
-
-      const key = descriptor._uid || descriptor.id || descriptor.alias;
-      if (!key) return;
-
-      // 1. Try matching by id
-      let matchIdx = -1;
-      if (descriptor.id) {
-        matchIdx = allItems.findIndex((i, idx) => !usedIndices.has(idx) && i.id === descriptor.id);
-      }
-
-      // 2. Try matching by alias
-      if (matchIdx === -1 && descriptor.alias) {
-        matchIdx = allItems.findIndex((i, idx) => !usedIndices.has(idx) && i.alias === descriptor.alias);
-      }
-
-      // 3. Fallback: match by position index
-      if (matchIdx === -1 && typeof descriptor.index === 'number' && descriptor.index < allItems.length) {
-        if (!usedIndices.has(descriptor.index)) {
-          matchIdx = descriptor.index;
-        }
-      }
-
-      if (matchIdx !== -1) {
-        usedIndices.add(matchIdx);
-        liveItems[key] = allItems[matchIdx];
-      }
-    });
+    const liveItems = matchLiveItems(itemIdentifiers, allItems);
 
     res.json({ liveItems });
   } catch (error) {
