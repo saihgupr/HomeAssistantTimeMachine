@@ -17,7 +17,7 @@
     "express": "^4.22.3",
     "js-yaml": "^4.1.0",
     "node-cron": "^4.2.1",
-    "undici": "^7.30.2",
+    "undici": "^7.30.4",
     "yaml": "^2.8.1"
   },
   "overrides": {
