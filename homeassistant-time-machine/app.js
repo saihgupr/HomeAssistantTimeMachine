@@ -10,6 +10,7 @@ const readline = require('readline');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const { resolveInside, isSafeRelativePath, isInside, realPathInside, realPathInsideParent } = require('./utils/path-safety');
+const { sanitizeOptionsForLog } = require('./utils/sanitize-options');
 
 const DATA_DIR = (() => {
   const addonDataRoot = '/data';
@@ -4575,10 +4576,7 @@ loadBackupState().then(() => {
             try {
               console.log(`[cron] Fetching addon options for job ${id}...`);
               const options = await getAddonOptions();
-              const sanitizedOptions = JSON.parse(JSON.stringify(options));
-              if (sanitizedOptions.long_lived_access_token) {
-                sanitizedOptions.long_lived_access_token = 'REDACTED';
-              }
+              const sanitizedOptions = sanitizeOptionsForLog(options);
               console.log(`[cron] Addon options for job ${id}:`, sanitizedOptions);
               try {
                 const response = await fetch(`http://localhost:${PORT}/api/backup-now`, {
